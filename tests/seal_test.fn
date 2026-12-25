@@ -1,0 +1,95 @@
+package seal
+
+import basex
+import octets
+import std.text
+
+fn secretFrom(first u64) octets.Octets {
+    var out = octets.New()
+    while out.Len() < 32 {
+        out.Push(first + u64.From(out.Len()))
+    }
+    out
+}
+
+fn keysFrom(first u64) Keys {
+    const keys = NewKeys(secretFrom(first)) else reason {
+        panic(reason)
+    }
+    keys
+}
+
+fn shown(value Option<String>) String {
+    match value {
+        Some(held): text.Copy(held)
+        None: "nothing"
+    }
+}
+
+test "signed texts are those of another program" {
+    const keys = keysFrom(0)
+    const signed = keys.Sign("cookie:id", "ciao è", 2000)
+    const want = "AAAAAAAAB9BjaWFvIMOo8t88Bm10pE1p392onfC2PbZfIlRHh1bbKrgjyZ" +
+        "3IPUs"
+    expect(signed == want)
+    expect(shown(keys.Open("cookie:id", signed, 1999)) == "ciao è")
+    expect(shown(keys.Open("cookie:id", signed, 2000)) == "nothing")
+    expect(shown(keys.Open("cookie:ie", signed, 1)) == "nothing")
+    expect(shown(keysFrom(1).Open("cookie:id", signed, 1)) == "nothing")
+}
+
+test "sealed texts are hidden and come back" {
+    const keys = keysFrom(0)
+    const sealed = keys.Seal("user", "secret", 0)
+    expect(sealed != keys.Seal("user", "secret", 0))
+    expect(shown(keys.Unseal("user", sealed, 1)) == "secret")
+    expect(shown(keys.Unseal("other", sealed, 1)) == "nothing")
+    const short = keys.Seal("user", "a", 5)
+    expect(shown(keys.Unseal("user", short, 5)) == "nothing")
+    expect(shown(keys.Open("user", sealed, 1)) == "nothing")
+    const signed = keys.Sign("user", "secret", 0)
+    expect(shown(keys.Unseal("user", signed, 1)) == "nothing")
+    expect(shown(keys.Unseal("user", keys.Seal("user", "", 0), 1)) == "")
+}
+
+test "every changed byte is noticed" {
+    const keys = keysFrom(0)
+    const texts = [keys.Sign("a", "value", 9), keys.Seal("a", "value", 9)]
+    for index, value in texts {
+        const whole = basex.Decode(value, .Base64URL) else {
+            panic("not base64")
+        }
+        var at usize = 0
+        while at < whole.Len() {
+            var changed = whole.Copy()
+            changed.Set(at, changed.At(at) ^ 1)
+            const wrong = basex.Encode(changed, .Base64URL)
+            const short = basex.Encode(whole.Part(0, at), .Base64URL)
+            if index == 0 {
+                expect(keys.Open("a", wrong, 1).IsNone())
+                expect(keys.Open("a", short, 1).IsNone())
+            } else {
+                expect(keys.Unseal("a", wrong, 1).IsNone())
+                expect(keys.Unseal("a", short, 1).IsNone())
+            }
+            at += 1
+        }
+    }
+    expect(keys.Open("a", "?", 1).IsNone())
+}
+
+test "old secrets still open" {
+    var keys = keysFrom(5)
+    const older = keysFrom(0)
+    keys.AddOld(secretFrom(0)) else reason {
+        panic(reason)
+    }
+    expect(shown(keys.Open("a", older.Sign("a", "x", 0), 1)) == "x")
+    expect(shown(keys.Unseal("a", older.Seal("a", "y", 0), 1)) == "y")
+    expect(older.Open("a", keys.Sign("a", "x", 0), 1).IsNone())
+    match NewKeys(octets.FromText("short")) {
+        Ok(taken): panic("took a short secret")
+        Err(reason): expect(reason == "secret is shorter than 32 bytes")
+    }
+    expect(NewSecret().Len() == 32 && !NewSecret().Equal(NewSecret()))
+}

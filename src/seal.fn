@@ -1,0 +1,153 @@
+package seal
+
+import basex
+import octets
+import std.bytes
+import vec
+
+// The keys that texts are signed and sealed with.
+struct Keys {
+    // Holds pairs: a key that signs and a key that seals.
+    keys vec.Vec<octets.Octets>
+
+    // Adds a secret that was used before. Texts made with it are still opened,
+    // but new ones are made with the first.
+    fn AddOld(&self, secret octets.Octets) Result<void, String> {
+        if secret.Len() < 32 return .Err("secret is shorter than 32 bytes")
+        self.keys.Push(mac(secret, octets.FromText("seal v1 sign")))
+        self.keys.Push(mac(secret, octets.FromText("seal v1 seal")))
+        .Ok()
+    }
+
+    fn key(self, place usize) octets.Octets {
+        const key = self.keys.At(place, fn(key octets.Octets) octets.Octets {
+            key.Copy()
+        }) else {
+            panic("no such key")
+        }
+        key
+    }
+
+    // Signs a text, which stays readable. The result opens only for the same
+    // purpose, such as the name of a cookie, and until a second since 1970.
+    // Zero stands for no end.
+    fn Sign(self, purpose String, value String, until u64) String {
+        const data = message(value, until)
+        var out = data.Copy()
+        out.Add(mac(self.key(0), bound(purpose, data)))
+        basex.Encode(out, .Base64URL)
+    }
+
+    // Returns the text that `Sign` made something of, or nothing when it was
+    // changed, is for another purpose or is over.
+    fn Open(self, purpose String, signed String, now u64) Option<String> {
+        const all = basex.Decode(signed, .Base64URL) else {
+            return .None
+        }
+        if all.Len() < 40 return .None
+        const end = all.Len() - 32
+        const data = all.Part(0, end)
+        const tag = all.Part(end, all.Len())
+        const input = bound(purpose, data)
+        var at usize = 0
+        while at < self.keys.Len() {
+            if isSame(mac(self.key(at), input), tag) {
+                return content(data, now)
+            }
+            at += 2
+        }
+        .None
+    }
+
+    // Encrypts a text, so that nobody without the keys can read or change it.
+    // What was said of `Sign` goes for this too.
+    fn Seal(self, purpose String, value String, until u64) String {
+        const data = message(value, until)
+        const out = bytes.EncryptAES256GCM(
+            self.key(1).Bytes(),
+            data.Bytes(),
+            purpose
+        ) else {
+            panic("cannot encrypt")
+        }
+        basex.Encode(octets.FromBytes(out), .Base64URL)
+    }
+
+    // Returns the text that `Seal` hid, or nothing when it was changed, is for
+    // another purpose or is over.
+    fn Unseal(self, purpose String, sealed String, now u64) Option<String> {
+        const all = basex.Decode(sealed, .Base64URL) else {
+            return .None
+        }
+        const data = all.Bytes()
+        var at usize = 1
+        while at < self.keys.Len() {
+            match bytes.DecryptAES256GCM(
+                self.key(at).Bytes(),
+                data,
+                purpose
+            ) {
+                Ok(plain): {
+                    return content(octets.FromBytes(plain), now)
+                }
+                Err(error): {}
+            }
+            at += 2
+        }
+        .None
+    }
+}
+
+fn message(value String, until u64) octets.Octets {
+    var out = octets.New()
+    out.PushBig(until, 8)
+    out.AddText(value)
+    out
+}
+
+// Puts the purpose and its size before what is signed, so that no other purpose
+// gives the same bytes.
+fn bound(purpose String, data octets.Octets) octets.Octets {
+    const name = octets.FromText(purpose)
+    var out = octets.New()
+    out.PushBig(u64.From(name.Len()), 8)
+    out.Add(name)
+    out.Add(data)
+    out
+}
+
+fn content(data octets.Octets, now u64) Option<String> {
+    if data.Len() < 8 return .None
+    const until = data.Big(0, 8)
+    if until != 0 && now >= until return .None
+    data.Part(8, data.Len()).Text()
+}
+
+fn mac(key octets.Octets, data octets.Octets) octets.Octets {
+    const out = bytes.HmacSha256(key.Bytes(), data.Bytes()) else {
+        panic("cannot sign")
+    }
+    octets.FromBytes(out)
+}
+
+fn isSame(left octets.Octets, right octets.Octets) bool {
+    bytes.ConstantTimeEqual(left.Bytes(), right.Bytes())
+}
+
+// Makes keys of a secret with at least 32 bytes that only the program knows.
+// They must be random, as from `NewSecret`, and not a password.
+fn NewKeys(secret octets.Octets) Result<Keys, String> {
+    var out = Keys { keys = vec.New<octets.Octets>() }
+    out.AddOld(secret) else reason {
+        return .Err(reason)
+    }
+    .Ok(out)
+}
+
+// Draws a random secret of 32 bytes, to keep in the settings of a program.
+fn NewSecret() octets.Octets {
+    const drawn = bytes.Random(32) else {
+        panic("no random bytes")
+    }
+    octets.FromBytes(drawn)
+}
